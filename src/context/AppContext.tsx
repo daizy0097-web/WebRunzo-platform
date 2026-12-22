@@ -328,6 +328,7 @@ interface AppContextType {
   isSupabaseReady: boolean;
   refreshData: () => Promise<void>;
   isLoadingData: boolean;
+  isSessionRestoring: boolean;
 }
 
 export const AppContext = createContext<AppContextType | undefined>(undefined);
@@ -528,6 +529,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [activityLogs, setActivityLogs] = useState<ActivityLog[]>([]);
   const [settings, setSettings] = useState<AdminSettings>(INITIAL_SETTINGS);
   const [isLoadingData, setIsLoadingData] = useState<boolean>(false);
+  const [isSessionRestoring, setIsSessionRestoring] = useState<boolean>(isSupabaseConfigured);
 
   const [session, setSession] = useState<UserSession>({
     role: 'guest',
@@ -886,6 +888,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       } catch (err) {
         console.warn('Could not restore Supabase session:', err);
+      } finally {
+        if (isMounted) {
+          setIsSessionRestoring(false);
+        }
       }
     };
 
@@ -3000,6 +3006,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         isPremiumClient,
         isSupabaseReady: isSupabaseConfigured,
         isLoadingData,
+        isSessionRestoring,
         refreshData,
       }}
     >

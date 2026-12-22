@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import {
   User,
@@ -18,14 +18,13 @@ import {
 import { supabase, isSupabaseConfigured } from '../../lib/supabase';
 
 export const ClientProfile: React.FC = () => {
-  const { activeCustomer, updateCustomer, showToast } = useApp();
+  const { currentClientCustomer, isLoadingData, updateCustomer, showToast } = useApp();
+  const customer = currentClientCustomer;
 
-  if (!activeCustomer) return null;
-
-  const [businessName, setBusinessName] = useState(activeCustomer.businessName);
-  const [name, setName] = useState(activeCustomer.name);
-  const [phone, setPhone] = useState(activeCustomer.phone);
-  const [address, setAddress] = useState(activeCustomer.customContent?.address || '100 Innovation Blvd, Suite 400');
+  const [businessName, setBusinessName] = useState(customer?.businessName || '');
+  const [name, setName] = useState(customer?.name || '');
+  const [phone, setPhone] = useState(customer?.phone || '');
+  const [address, setAddress] = useState(customer?.customContent?.address || '100 Innovation Blvd, Suite 400');
 
   const [currentPass, setCurrentPass] = useState('');
   const [newPass, setNewPass] = useState('');
@@ -35,19 +34,47 @@ export const ClientProfile: React.FC = () => {
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!customer) return;
+    setBusinessName(customer.businessName || '');
+    setName(customer.name || '');
+    setPhone(customer.phone || '');
+    setAddress(customer.customContent?.address || '100 Innovation Blvd, Suite 400');
+  }, [customer?.id, customer?.businessName, customer?.name, customer?.phone, customer?.customContent?.address]);
+
+  if (isLoadingData && !customer) {
+    return (
+      <div className="bg-slate-950/80 p-10 rounded-3xl border border-slate-800 flex flex-col items-center justify-center text-slate-300">
+        <div className="w-8 h-8 rounded-full border-2 border-indigo-500 border-t-transparent animate-spin mb-3" />
+        <p className="text-sm font-semibold text-white">Loading your business profile…</p>
+      </div>
+    );
+  }
+
+  if (!customer) {
+    return (
+      <div className="bg-slate-950/80 p-10 rounded-3xl border border-slate-800 text-center space-y-2">
+        <h2 className="text-base font-bold text-white">Profile unavailable</h2>
+        <p className="text-xs text-slate-400">
+          We couldn&apos;t load your linked customer account. Please refresh the page or contact support.
+        </p>
+      </div>
+    );
+  }
+
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSavingProfile(true);
     try {
-      const { authStatus: _protectedAuthStatus, ...existingContent } = activeCustomer.customContent || {};
-      const result = await updateCustomer(activeCustomer.id, {
+      const { authStatus: _protectedAuthStatus, ...existingContent } = customer.customContent || {};
+      const result = await updateCustomer(customer.id, {
         businessName,
         name,
         phone,
         customContent: {
           ...existingContent,
           address,
-        } as typeof activeCustomer.customContent,
+        } as typeof customer.customContent,
       });
       if (!result.success) {
         return;
@@ -210,7 +237,7 @@ export const ClientProfile: React.FC = () => {
                   <label className="block text-slate-300 font-semibold mb-1">Registered Account Email</label>
                   <input
                     type="email"
-                    value={activeCustomer.email}
+                    value={customer.email}
                     readOnly
                     disabled
                     className="w-full p-2.5 rounded-xl border border-slate-800 bg-slate-900/60 text-slate-400 cursor-not-allowed focus:outline-none"

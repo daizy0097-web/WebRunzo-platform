@@ -20,12 +20,32 @@ declare global {
 }
 
 export const ClientPlan: React.FC = () => {
-  const { activeCustomer, plans, settings, refreshData, showToast } = useApp();
-
-  if (!activeCustomer) return null;
-
+  const { currentClientCustomer, isLoadingData, plans, settings, refreshData, showToast } = useApp();
   const [isProcessing, setIsProcessing] = React.useState(false);
-  const currentPlan = plans.find((p) => p.id === activeCustomer.planId);
+
+  const customer = currentClientCustomer;
+
+  if (isLoadingData && !customer) {
+    return (
+      <div className="bg-slate-950/80 p-10 rounded-3xl border border-slate-800 flex flex-col items-center justify-center text-slate-300">
+        <div className="w-8 h-8 rounded-full border-2 border-indigo-500 border-t-transparent animate-spin mb-3" />
+        <p className="text-sm font-semibold text-white">Loading your plan details…</p>
+      </div>
+    );
+  }
+
+  if (!customer) {
+    return (
+      <div className="bg-slate-950/80 p-10 rounded-3xl border border-slate-800 text-center space-y-2">
+        <h2 className="text-base font-bold text-white">Plan details unavailable</h2>
+        <p className="text-xs text-slate-400">
+          We couldn&apos;t load your linked customer account. Please refresh the page or contact support.
+        </p>
+      </div>
+    );
+  }
+
+  const currentPlan = plans.find((p) => p.id === customer.planId);
 
   const handleUpgradePlan = async (newPlanId: string) => {
     setIsProcessing(true);
@@ -44,7 +64,7 @@ export const ClientPlan: React.FC = () => {
         },
         body: JSON.stringify({
           planId: newPlanId,
-          customerId: activeCustomer.id,
+          customerId: customer.id,
         }),
       });
 
@@ -80,9 +100,9 @@ export const ClientPlan: React.FC = () => {
         description: `${data.planName} Annual Retainer`,
         order_id: data.orderId,
         prefill: {
-          name: data.customer?.name || activeCustomer.name,
-          email: data.customer?.email || activeCustomer.email,
-          contact: data.customer?.phone || activeCustomer.phone,
+          name: data.customer?.name || customer.name,
+          email: data.customer?.email || customer.email,
+          contact: data.customer?.phone || customer.phone,
         },
         theme: {
           color: '#4f46e5',
@@ -113,7 +133,7 @@ export const ClientPlan: React.FC = () => {
                 razorpay_payment_id: response.razorpay_payment_id,
                 razorpay_signature: response.razorpay_signature,
                 planId: newPlanId,
-                customerId: activeCustomer.id,
+                customerId: customer.id,
               }),
             });
 
@@ -200,15 +220,15 @@ export const ClientPlan: React.FC = () => {
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 pt-6 text-xs">
           <div className="space-y-1">
             <div className="text-slate-400 font-semibold">Activation Date</div>
-            <div className="font-mono text-white text-sm">{activeCustomer.planStartDate}</div>
+            <div className="font-mono text-white text-sm">{customer.planStartDate || '—'}</div>
           </div>
           <div className="space-y-1">
             <div className="text-slate-400 font-semibold">Next Renewal Expiry</div>
-            <div className="font-mono text-amber-400 text-sm font-bold">{activeCustomer.planExpiryDate}</div>
+            <div className="font-mono text-amber-400 text-sm font-bold">{customer.planExpiryDate || '—'}</div>
           </div>
           <div className="space-y-1">
             <div className="text-slate-400 font-semibold">Turnaround SLA</div>
-            <div className="text-emerald-400 text-sm font-bold">⚡ {currentPlan?.turnaroundDays} Business Days</div>
+            <div className="text-emerald-400 text-sm font-bold">⚡ {currentPlan?.turnaroundDays ?? '—'} Business Days</div>
           </div>
         </div>
       </div>
@@ -219,7 +239,7 @@ export const ClientPlan: React.FC = () => {
         
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
           {plans.map((p) => {
-            const isCurrent = p.id === activeCustomer.planId;
+            const isCurrent = p.id === customer.planId;
 
             return (
               <div

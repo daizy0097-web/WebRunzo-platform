@@ -13,12 +13,32 @@ import {
 } from 'lucide-react';
 
 export const ClientPayments: React.FC = () => {
-  const { activeCustomer, payments, plans, settings, showToast } = useApp();
+  const { currentClientCustomer, isLoadingData, payments, plans, settings, showToast } = useApp();
 
-  if (!activeCustomer) return null;
+  const customer = currentClientCustomer;
 
-  const clientPayments = payments.filter((p) => p.customerId === activeCustomer.id);
-  const currentPlan = plans.find((p) => p.id === activeCustomer.planId);
+  if (isLoadingData && !customer) {
+    return (
+      <div className="bg-slate-950/80 p-10 rounded-3xl border border-slate-800 flex flex-col items-center justify-center text-slate-300">
+        <div className="w-8 h-8 rounded-full border-2 border-indigo-500 border-t-transparent animate-spin mb-3" />
+        <p className="text-sm font-semibold text-white">Loading billing history…</p>
+      </div>
+    );
+  }
+
+  if (!customer) {
+    return (
+      <div className="bg-slate-950/80 p-10 rounded-3xl border border-slate-800 text-center space-y-2">
+        <h2 className="text-base font-bold text-white">Billing history unavailable</h2>
+        <p className="text-xs text-slate-400">
+          We couldn&apos;t load your linked customer account. Please refresh the page or contact support.
+        </p>
+      </div>
+    );
+  }
+
+  const clientPayments = payments.filter((p) => p.customerId === customer.id);
+  const currentPlan = plans.find((p) => p.id === customer.planId);
 
   const handleDownloadInvoice = (pmt: any) => {
     const receiptHtml = `
@@ -58,9 +78,9 @@ export const ClientPayments: React.FC = () => {
         <div class="details-grid">
           <div class="details-box">
             <h4>Billed To</h4>
-            <div style="font-weight: bold;">${activeCustomer.name}</div>
-            <div>${activeCustomer.businessName}</div>
-            <div style="color: #64748b;">${activeCustomer.email}</div>
+            <div style="font-weight: bold;">${customer.name}</div>
+            <div>${customer.businessName}</div>
+            <div style="color: #64748b;">${customer.email}</div>
           </div>
           <div class="details-box">
             <h4>Payment Method</h4>
@@ -141,7 +161,7 @@ export const ClientPayments: React.FC = () => {
 
         <div className="bg-slate-950/90 p-5 rounded-2xl border border-slate-800 space-y-1">
           <div className="text-xs text-slate-400">Next Scheduled Invoice</div>
-          <div className="text-lg font-bold text-white font-mono">{activeCustomer.planExpiryDate}</div>
+          <div className="text-lg font-bold text-white font-mono">{customer.planExpiryDate || '—'}</div>
           <div className="text-[11px] text-slate-400">{formatINR(currentPlan?.annualPrice || 24999, settings?.currencySymbol)} (Annual)</div>
         </div>
 
@@ -178,7 +198,13 @@ export const ClientPayments: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60">
-              {clientPayments.map((pmt) => (
+              {clientPayments.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="p-8 text-center text-slate-400 text-xs">
+                    No billing transactions recorded yet.
+                  </td>
+                </tr>
+              ) : clientPayments.map((pmt) => (
                 <tr key={pmt.id} className="hover:bg-slate-900/40 transition">
                   <td className="p-4 sm:px-6 font-medium">
                     <div className="font-bold text-white">{pmt.planName} Annual Setup & Hosting</div>

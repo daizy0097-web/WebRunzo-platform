@@ -16,13 +16,25 @@ import { ClientPremiumScripts } from './ClientPremiumScripts';
 import { ClientLogin } from './ClientLogin';
 
 export const ClientHome: React.FC = () => {
-  const { clientTab, session, currentClientCustomer, isPasswordResetMode, customers } = useApp();
+  const {
+    clientTab,
+    session,
+    currentClientCustomer,
+    isPasswordResetMode,
+    isSessionRestoring,
+    isLoadingData,
+    customers,
+  } = useApp();
 
   const isClientRole = session.role === 'normal_client' || session.role === 'premium_client';
+  const isResolvingSession =
+    !isPasswordResetMode && (isSessionRestoring || (isClientRole && !currentClientCustomer && isLoadingData));
   const shouldRenderPortal = !isPasswordResetMode && isClientRole && !!currentClientCustomer;
 
   console.log('[AUTH_DIAGNOSTIC] ClientHome render evaluation:', {
     isPasswordResetMode,
+    isSessionRestoring,
+    isLoadingData,
     sessionRole: session.role,
     sessionCustomerId: session.customerId,
     hasCurrentClientCustomer: !!currentClientCustomer,
@@ -30,8 +42,8 @@ export const ClientHome: React.FC = () => {
     currentClientBusiness: currentClientCustomer?.businessName,
     customersInStateCount: customers.length,
     shouldRenderPortal,
-    renderChoice: shouldRenderPortal ? 'ClientLayout' : 'ClientLogin',
-    blockingReasons: !shouldRenderPortal
+    renderChoice: isResolvingSession ? 'RestoringSession' : shouldRenderPortal ? 'ClientLayout' : 'ClientLogin',
+    blockingReasons: !shouldRenderPortal && !isResolvingSession
       ? {
           isPasswordResetMode,
           notClientRole: !isClientRole,
@@ -39,6 +51,16 @@ export const ClientHome: React.FC = () => {
         }
       : null,
   });
+
+  if (isResolvingSession) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-6 text-slate-300">
+        <div className="w-10 h-10 rounded-full border-2 border-indigo-500 border-t-transparent animate-spin mb-4" />
+        <p className="text-sm font-semibold text-white">Restoring your workspace…</p>
+        <p className="text-xs text-slate-500 mt-1">Please wait a moment while we verify your session.</p>
+      </div>
+    );
+  }
 
   // If in password recovery mode, or not authenticated as client or no current client customer, show ClientLogin
   if (!shouldRenderPortal) {

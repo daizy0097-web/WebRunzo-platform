@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { 
   Globe, 
@@ -32,11 +32,11 @@ import { Template } from '../../types';
 import { supabase } from '../../lib/supabase';
 
 export const ClientWebsite: React.FC = () => {
-  const { 
-    activeCustomer, 
+  const {
     currentClientCustomer,
-    templates, 
-    updateCustomer, 
+    isLoadingData,
+    templates,
+    updateCustomer,
     openPreviewModal,
     setClientTab,
     openConciergeModal,
@@ -45,25 +45,15 @@ export const ClientWebsite: React.FC = () => {
     refreshData
   } = useApp();
 
-  const customer = currentClientCustomer || activeCustomer;
+  const customer = currentClientCustomer;
 
-  if (!customer) {
-    return (
-      <div className="p-8 text-center text-slate-400">
-        Customer website profile not found.
-      </div>
-    );
-  }
+  // Content Editor States (always called unconditionally before any early return)
+  const [headline, setHeadline] = useState(customer?.customContent?.headline || '');
+  const [tagline, setTagline] = useState(customer?.customContent?.tagline || '');
+  const [contactEmail, setContactEmail] = useState(customer?.customContent?.contactEmail || customer?.email || '');
+  const [contactPhone, setContactPhone] = useState(customer?.customContent?.contactPhone || customer?.phone || '');
+  const [address, setAddress] = useState(customer?.customContent?.address || '100 Innovation Blvd, Suite 400');
 
-  const currentTemplate = templates.find((t) => t.id === customer.templateId);
-
-  // Content Editor States
-  const [headline, setHeadline] = useState(customer.customContent?.headline || '');
-  const [tagline, setTagline] = useState(customer.customContent?.tagline || '');
-  const [contactEmail, setContactEmail] = useState(customer.customContent?.contactEmail || customer.email);
-  const [contactPhone, setContactPhone] = useState(customer.customContent?.contactPhone || customer.phone);
-  const [address, setAddress] = useState(customer.customContent?.address || '100 Innovation Blvd, Suite 400');
-  
   // Migration Template Modal
   const [showTemplateModal, setShowTemplateModal] = useState(false);
 
@@ -72,22 +62,74 @@ export const ClientWebsite: React.FC = () => {
   const [deployStep, setDeployStep] = useState<string>('');
   const [dnsStatus, setDnsStatus] = useState<'verified' | 'verifying' | 'idle'>('verified');
 
-  const deployment = customer.deployment || {
-    id: `dep_${customer.id}`,
-    status: 'ready',
-    environment: 'production',
-    framework: 'React / Vite SSR',
-    edgeLocation: 'iad1 (US East / Global Anycast)',
-    lastDeployedAt: 'Just now',
-    buildDurationSeconds: 18,
-    commitMessage: 'Automated CI/CD build sync',
-    sslStatus: 'active',
-    cdnStatus: 'active',
-  };
-
   // Saving states
   const [isSavingContent, setIsSavingContent] = useState(false);
   const [isSwitchingTemplate, setIsSwitchingTemplate] = useState(false);
+
+  useEffect(() => {
+    if (!customer) return;
+    setHeadline(customer.customContent?.headline || '');
+    setTagline(customer.customContent?.tagline || '');
+    setContactEmail(customer.customContent?.contactEmail || customer.email || '');
+    setContactPhone(customer.customContent?.contactPhone || customer.phone || '');
+    setAddress(customer.customContent?.address || '100 Innovation Blvd, Suite 400');
+  }, [
+    customer?.id,
+    customer?.email,
+    customer?.phone,
+    customer?.customContent?.headline,
+    customer?.customContent?.tagline,
+    customer?.customContent?.contactEmail,
+    customer?.customContent?.contactPhone,
+    customer?.customContent?.address,
+  ]);
+
+  if (isLoadingData && !customer) {
+    return (
+      <div className="bg-slate-950/80 p-10 rounded-3xl border border-slate-800 flex flex-col items-center justify-center text-slate-300">
+        <div className="w-8 h-8 rounded-full border-2 border-indigo-500 border-t-transparent animate-spin mb-3" />
+        <p className="text-sm font-semibold text-white">Loading your website configuration…</p>
+      </div>
+    );
+  }
+
+  if (!customer) {
+    return (
+      <div className="bg-slate-950/80 p-10 rounded-3xl border border-slate-800 text-center space-y-2">
+        <h2 className="text-base font-bold text-white">Website profile unavailable</h2>
+        <p className="text-xs text-slate-400">
+          We couldn&apos;t load your linked customer website. Please refresh the page or contact support.
+        </p>
+      </div>
+    );
+  }
+
+  const currentTemplate = templates.find((t) => t.id === customer.templateId);
+
+  const rawDeployment = (customer.deployment || {}) as Record<string, any>;
+  const edgeLocation =
+    typeof rawDeployment.edgeLocation === 'string' && rawDeployment.edgeLocation.trim()
+      ? rawDeployment.edgeLocation.trim()
+      : 'iad1 (US East / Global Anycast)';
+  const deployment = {
+    id: rawDeployment.id || rawDeployment.deploymentId || `dep_${customer.id}`,
+    status: rawDeployment.status || rawDeployment.deploymentStatus || 'ready',
+    environment: rawDeployment.environment || 'production',
+    framework: rawDeployment.framework || 'React / Vite SSR',
+    edgeLocation,
+    lastDeployedAt:
+      typeof rawDeployment.lastDeployedAt === 'string' && rawDeployment.lastDeployedAt.trim()
+        ? rawDeployment.lastDeployedAt.trim()
+        : 'Just now',
+    buildDurationSeconds:
+      typeof rawDeployment.buildDurationSeconds === 'number' && Number.isFinite(rawDeployment.buildDurationSeconds)
+        ? rawDeployment.buildDurationSeconds
+        : 18,
+    commitMessage: rawDeployment.commitMessage || 'Automated CI/CD build sync',
+    sslStatus: rawDeployment.sslStatus || 'active',
+    cdnStatus: rawDeployment.cdnStatus || 'active',
+  };
+  const edgePopCode = deployment.edgeLocation.split(' ')[0] || 'iad1';
 
   const handleSaveContent = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -242,7 +284,7 @@ export const ClientWebsite: React.FC = () => {
             <div className="text-xs font-bold text-white">Vercel & Cloudflare Edge</div>
             <div className="text-[10px] text-emerald-400 flex items-center gap-1">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-              <span>Live in {deployment.edgeLocation.split(' ')[0]}</span>
+              <span>Live in {edgePopCode}</span>
             </div>
           </div>
         </div>

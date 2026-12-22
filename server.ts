@@ -950,7 +950,7 @@ app.post('/api/admin/convert-lead', adminConvertLeadLimiter, async (req, res) =>
 // API: Secure Admin Client Authentication & Password Link Management
 // Allows Admin to:
 //   1. Send / Resend secure one-time password setup link
-//   2. Force password reset when ownership changes (revokes active sessions)
+//   2. Force password reset when ownership changes (existing sessions are not automatically revoked)
 // Enforces zero-knowledge: Admin NEVER sets, stores, or views plaintext passwords.
 // =============================================================================
 app.post('/api/admin/client-auth/send-link', async (req, res) => {

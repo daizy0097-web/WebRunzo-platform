@@ -1177,7 +1177,7 @@ export const AdminCustomerProfile: React.FC = () => {
                 You are about to force a password reset for <strong className="text-white">{customer.name}</strong> ({customer.email}).
               </p>
               <ul className="list-disc pl-4 space-y-1 text-slate-400 text-[11px]">
-                <li>Existing client sessions will be invalidated.</li>
+                <li>Existing client sessions are not automatically revoked.</li>
                 <li>Password Setup Status will revert to <strong className="text-amber-400">Pending</strong>.</li>
                 <li>A fresh one-time setup link will be generated for the new owner.</li>
               </ul>
