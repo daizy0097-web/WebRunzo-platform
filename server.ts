@@ -187,14 +187,95 @@ app.use(
   })
 );
 
-// CORS and preflight handling for all API endpoints
-app.use('/api', (req, res, next) => {
-  const origin = req.headers.origin;
-  if (origin) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-  } else {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+const CANONICAL_APP_URL = 'https://web-runzo-platform-uo3h.vercel.app';
+
+const normalizeOrigin = (raw: string | undefined | null): string | null => {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
   }
+};
+
+const getAllowedCorsOrigins = (): Set<string> => {
+  const allowed = new Set<string>();
+  const canonical = normalizeOrigin(CANONICAL_APP_URL);
+  if (canonical) allowed.add(canonical);
+
+  const appUrl = normalizeOrigin(process.env.APP_URL);
+  if (appUrl) allowed.add(appUrl);
+
+  if (process.env.VERCEL_URL) {
+    const vercelOrigin = normalizeOrigin(
+      process.env.VERCEL_URL.startsWith('http')
+        ? process.env.VERCEL_URL
+        : `https://${process.env.VERCEL_URL}`
+    );
+    if (vercelOrigin) allowed.add(vercelOrigin);
+  }
+
+  if (process.env.ALLOWED_ORIGINS) {
+    for (const entry of process.env.ALLOWED_ORIGINS.split(',')) {
+      const normalized = normalizeOrigin(entry);
+      if (normalized) allowed.add(normalized);
+    }
+  }
+
+  return allowed;
+};
+
+const isAllowedCorsOrigin = (normalizedOrigin: string, requestHost?: string): boolean => {
+  if (getAllowedCorsOrigins().has(normalizedOrigin)) {
+    return true;
+  }
+
+  try {
+    const parsed = new URL(normalizedOrigin);
+    if (requestHost && parsed.host.toLowerCase() === requestHost.toLowerCase()) {
+      return true;
+    }
+    if (
+      process.env.NODE_ENV !== 'production' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+
+  return false;
+};
+
+// CORS and preflight handling for all API endpoints (validated origin allowlist)
+app.use('/api', (req, res, next) => {
+  const rawOrigin = req.headers.origin;
+  res.setHeader('Vary', 'Origin');
+
+  // Non-browser / server-to-server requests (e.g., Razorpay webhooks, health checks) omit Origin
+  if (!rawOrigin) {
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    return next();
+  }
+
+  const normalizedOrigin = normalizeOrigin(rawOrigin);
+  if (!normalizedOrigin || !isAllowedCorsOrigin(normalizedOrigin, req.headers.host)) {
+    if (req.method === 'OPTIONS') {
+      return res.status(403).json({
+        success: false,
+        code: 'CORS_ORIGIN_DENIED',
+        error: 'Origin is not permitted by CORS policy.',
+      });
+    }
+    return next();
+  }
+
+  res.setHeader('Access-Control-Allow-Origin', normalizedOrigin);
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept');
   res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -347,6 +428,41 @@ const clientRedeployLimiter = createRateLimiter({
   message: 'Redeploy rate limit exceeded. Please wait before triggering another production build.',
 });
 
+const isAiStudioUrl = (url: string | undefined | null): boolean => {
+  if (!url || typeof url !== 'string') return true;
+  const lower = url.trim().toLowerCase();
+  return (
+    !lower ||
+    lower.includes('aistudio.google.com') ||
+    lower.includes('googleusercontent.com')
+  );
+};
+
+// Resolves a clean, validated app redirect URL without hash fragments
+// (Supabase GoTrue Auth rejects redirect URLs containing `#`).
+const resolveAuthRedirectUrl = (req: express.Request): string => {
+  const originHeader = (req.headers.origin as string) || '';
+  const forwardedHost = (req.headers['x-forwarded-host'] as string) || (req.headers.host as string) || '';
+  const forwardedProto = (req.headers['x-forwarded-proto'] as string) || 'https';
+  const derivedHostUrl = forwardedHost ? `${forwardedProto}://${forwardedHost}` : '';
+  const vercelUrl = process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '';
+
+  let candidateAppUrl = '';
+  if (process.env.APP_URL && !isAiStudioUrl(process.env.APP_URL)) {
+    candidateAppUrl = process.env.APP_URL;
+  } else if (originHeader && !isAiStudioUrl(originHeader)) {
+    candidateAppUrl = originHeader;
+  } else if (derivedHostUrl && !isAiStudioUrl(derivedHostUrl)) {
+    candidateAppUrl = derivedHostUrl;
+  } else if (vercelUrl && !isAiStudioUrl(vercelUrl)) {
+    candidateAppUrl = vercelUrl;
+  } else {
+    candidateAppUrl = CANONICAL_APP_URL;
+  }
+
+  return `${candidateAppUrl.replace(/\/+$/, '')}/`;
+};
+
 // API: Health Check
 app.get('/api/health', (_req, res) => {
   res.json({
@@ -358,7 +474,6 @@ app.get('/api/health', (_req, res) => {
 
 // API: Lead to Client Conversion (Admin Only)
 app.post('/api/admin/convert-lead', adminConvertLeadLimiter, async (req, res) => {
-  const ADMIN_EMAIL = 'hello.webrunzo@gmail.com';
   let isNewAuthUser = false;
   let authUserId: string | null = null;
   let supabaseAdmin: any = null;
@@ -487,12 +602,12 @@ app.post('/api/admin/convert-lead', adminConvertLeadLimiter, async (req, res) =>
       });
     }
 
-    // Prevent collision with Admin email
-    if (email === ADMIN_EMAIL.toLowerCase() || email === (authUserData.user.email || '').toLowerCase()) {
+    // Prevent collision with the authenticated admin account email (role conflicts also checked below)
+    if (email === (authUserData.user.email || '').toLowerCase()) {
       return res.status(400).json({
         success: false,
         code: 'ADMIN_EMAIL_CONFLICT',
-        error: 'Cannot convert lead using the Master Admin email address. Clients must have distinct email accounts.',
+        error: 'Cannot convert lead using an administrator email address. Clients must have distinct email accounts.',
       });
     }
 
@@ -522,8 +637,7 @@ app.post('/api/admin/convert-lead', adminConvertLeadLimiter, async (req, res) =>
     authUserId = existingProfByEmail?.id || null;
     let actionLink: string | null = null;
     let invitationSent = false;
-    const appUrl = (process.env.APP_URL || 'http://localhost:3000').replace(/\/+$/, '');
-    const redirectUrl = `${appUrl}/#/client`;
+    const redirectUrl = resolveAuthRedirectUrl(req);
 
     // -------------------------------------------------------------------------
     // 4. AUTH PROVISIONING (SERVER-SIDE ADMIN API) - EXECUTED BEFORE MUTATIONS
@@ -917,42 +1031,8 @@ app.post('/api/admin/client-auth/send-link', async (req, res) => {
       });
     }
 
-    const CANONICAL_APP_URL = 'https://web-runzo-platform-uo3h.vercel.app';
-
-    const isAiStudioUrl = (url: string | undefined | null): boolean => {
-      if (!url || typeof url !== 'string') return true;
-      const lower = url.trim().toLowerCase();
-      return (
-        !lower ||
-        lower.includes('aistudio.google.com') ||
-        lower.includes('googleusercontent.com')
-      );
-    };
-
-    const originHeader = (req.headers.origin as string) || '';
-    const forwardedHost = (req.headers['x-forwarded-host'] as string) || (req.headers.host as string) || '';
-    const forwardedProto = (req.headers['x-forwarded-proto'] as string) || 'https';
-    const derivedHostUrl = forwardedHost ? `${forwardedProto}://${forwardedHost}` : '';
-    const vercelUrl = process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '';
-
-    let candidateAppUrl = '';
-    if (process.env.APP_URL && !isAiStudioUrl(process.env.APP_URL)) {
-      candidateAppUrl = process.env.APP_URL;
-    } else if (originHeader && !isAiStudioUrl(originHeader)) {
-      candidateAppUrl = originHeader;
-    } else if (derivedHostUrl && !isAiStudioUrl(derivedHostUrl)) {
-      candidateAppUrl = derivedHostUrl;
-    } else if (vercelUrl && !isAiStudioUrl(vercelUrl)) {
-      candidateAppUrl = vercelUrl;
-    } else {
-      candidateAppUrl = CANONICAL_APP_URL;
-    }
-
-    const appUrl = candidateAppUrl.replace(/\/+$/, '');
-
     // Note: Supabase GoTrue Auth rejects redirect URLs containing fragment/hash (#).
-    // Using clean base URL (${appUrl}/) so Supabase successfully appends #access_token=...&type=recovery.
-    const redirectUrl = `${appUrl}/`;
+    const redirectUrl = resolveAuthRedirectUrl(req);
 
     // Look up or provision auth user
     let clientUserId = customer.user_id;
@@ -970,14 +1050,35 @@ app.post('/api/admin/client-auth/send-link', async (req, res) => {
       }
     }
 
-    // 2. If not confirmed by ID, check if user exists in auth directory by email
+    // 2. If not confirmed by ID, paginate through auth directory by email
     if (!authUserExists) {
       try {
-        const { data: listData } = await supabaseAdmin.auth.admin.listUsers({ page: 1, perPage: 100 });
-        const existingUser = (listData?.users || []).find((u: any) => u.email?.toLowerCase() === clientEmail);
-        if (existingUser) {
-          clientUserId = existingUser.id;
-          authUserExists = true;
+        let page = 1;
+        const perPage = 500;
+        let hasMore = true;
+
+        while (!authUserExists && hasMore) {
+          const { data: listData, error: listError } = await supabaseAdmin.auth.admin.listUsers({
+            page,
+            perPage,
+          });
+
+          if (listError) {
+            console.warn('listUsers directory check warning:', listError.message);
+            hasMore = false;
+            break;
+          }
+
+          const users = listData?.users || [];
+          const existingUser = users.find((u: any) => u.email?.toLowerCase() === clientEmail);
+          if (existingUser) {
+            clientUserId = existingUser.id;
+            authUserExists = true;
+          } else if (users.length < perPage) {
+            hasMore = false;
+          } else {
+            page++;
+          }
         }
       } catch (listErr: any) {
         console.warn('listUsers directory check warning:', listErr?.message);
@@ -1025,7 +1126,9 @@ app.post('/api/admin/client-auth/send-link', async (req, res) => {
       }
     }
 
-    // When forcing password reset for ownership change: mark pending and revoke sessions
+    // When forcing password reset for ownership change: mark pending.
+    // Note: Installed @supabase/auth-js GoTrueAdminApi.signOut(jwt, scope) requires
+    // the target user's active JWT and does not support revoking sessions by user ID.
     if (actionType === 'reset' && clientUserId) {
       try {
         await supabaseAdmin.auth.admin.updateUserById(clientUserId, {
@@ -1118,11 +1221,12 @@ app.post('/api/admin/client-auth/send-link', async (req, res) => {
     return res.json({
       success: true,
       emailSent: true,
+      sessionsRevoked: false,
       maskedEmail,
       passwordSetupStatus: 'Pending',
       lastLinkSentAt: nowIso,
       message: actionType === 'reset'
-        ? `Password reset link sent to ${maskedEmail}. Existing sessions revoked.`
+        ? `Password reset link sent to ${maskedEmail}. Existing sessions were not automatically revoked.`
         : `Password setup link sent to ${maskedEmail}.`,
     });
   } catch (err: any) {
@@ -1149,55 +1253,125 @@ app.post('/api/client/confirm-password-setup', async (req, res) => {
       return res.status(401).json({ success: false, error: 'Unauthorized: Invalid token.' });
     }
 
-    const adminCheck = getAdminClient();
-    const supabaseAdmin = adminCheck.client;
-    if (supabaseAdmin) {
-      try {
-        await supabaseAdmin.auth.admin.updateUserById(authUserData.user.id, {
-          user_metadata: {
-            ...(authUserData.user.user_metadata || {}),
-            password_setup_status: 'completed',
-            setup_completed_at: new Date().toISOString(),
-          },
-        });
-      } catch (metaErr: any) {
-        console.warn('Note updating user metadata on setup confirm:', metaErr?.message);
-      }
-    }
-
-    // Update customer custom_content authStatus
     const callerClient = getCallerClient(token);
-    const { data: cust } = await callerClient
-      .from('customers')
-      .select('id, custom_content, activity_history')
-      .eq('email', authUserData.user.email)
+    const { data: callerProfile, error: profileErr } = await callerClient
+      .from('profiles')
+      .select('id, role, customer_id, full_name')
+      .eq('id', authUserData.user.id)
       .maybeSingle();
 
-    if (cust) {
-      const nowIso = new Date().toISOString();
-      const updatedCustomContent = {
-        ...(cust.custom_content || {}),
-        authStatus: {
-          passwordSetupStatus: 'Completed',
-          setupCompletedAt: nowIso,
-          lastLinkSentAt: cust.custom_content?.authStatus?.lastLinkSentAt,
-        },
-      };
+    if (profileErr) {
+      console.error('Database error fetching caller profile in confirm-password-setup:', profileErr);
+      return res.status(500).json({
+        success: false,
+        code: 'PROFILE_LOOKUP_FAILED',
+        error: 'Failed to verify user profile.',
+      });
+    }
 
-      const updatedHistory = [
-        {
-          id: `act-${Date.now()}`,
-          date: nowIso.split('T')[0],
-          action: 'Client successfully configured and secured account password.',
-          user: authUserData.user.user_metadata?.full_name || 'Client',
-        },
-        ...(Array.isArray(cust.activity_history) ? cust.activity_history : []),
-      ];
+    if (!callerProfile || callerProfile.role !== 'client') {
+      return res.status(403).json({
+        success: false,
+        code: 'FORBIDDEN',
+        error: 'Forbidden: Only client accounts can confirm password setup.',
+      });
+    }
 
-      await callerClient.from('customers').update({
+    if (!callerProfile.customer_id) {
+      return res.status(400).json({
+        success: false,
+        code: 'MISSING_CUSTOMER_MAPPING',
+        error: 'No customer record is mapped to this client account.',
+      });
+    }
+
+    // Update customer custom_content authStatus strictly via profiles.customer_id
+    const { data: cust, error: custFetchErr } = await callerClient
+      .from('customers')
+      .select('id, custom_content, activity_history')
+      .eq('id', callerProfile.customer_id)
+      .maybeSingle();
+
+    if (custFetchErr) {
+      console.error('Database error fetching customer in confirm-password-setup:', custFetchErr);
+      return res.status(500).json({
+        success: false,
+        code: 'CUSTOMER_LOOKUP_FAILED',
+        error: 'Failed to retrieve linked customer account.',
+      });
+    }
+
+    if (!cust) {
+      return res.status(404).json({
+        success: false,
+        code: 'CUSTOMER_NOT_FOUND',
+        error: 'Linked customer record not found.',
+      });
+    }
+
+    const adminCheck = getAdminClient();
+    const supabaseAdmin = adminCheck.client;
+    if (!supabaseAdmin) {
+      return res.status(503).json({
+        success: false,
+        code: adminCheck.code || 'CONFIG_BLOCKER',
+        error: adminCheck.error || 'Server configuration error: admin client is required to record password setup completion.',
+      });
+    }
+
+    try {
+      const { error: metaUpdateErr } = await supabaseAdmin.auth.admin.updateUserById(authUserData.user.id, {
+        user_metadata: {
+          ...(authUserData.user.user_metadata || {}),
+          password_setup_status: 'completed',
+          setup_completed_at: new Date().toISOString(),
+        },
+      });
+      if (metaUpdateErr) {
+        console.warn('Note updating user metadata on setup confirm:', metaUpdateErr.message);
+      }
+    } catch (metaErr: any) {
+      console.warn('Note updating user metadata on setup confirm:', metaErr?.message);
+    }
+
+    const nowIso = new Date().toISOString();
+    const updatedCustomContent = {
+      ...(cust.custom_content || {}),
+      authStatus: {
+        passwordSetupStatus: 'Completed',
+        setupCompletedAt: nowIso,
+        lastLinkSentAt: cust.custom_content?.authStatus?.lastLinkSentAt,
+      },
+    };
+
+    const updatedHistory = [
+      {
+        id: `act-${Date.now()}`,
+        date: nowIso.split('T')[0],
+        action: 'Client successfully configured and secured account password.',
+        user: callerProfile.full_name || authUserData.user.user_metadata?.full_name || 'Client',
+      },
+      ...(Array.isArray(cust.activity_history) ? cust.activity_history : []),
+    ];
+
+    // Protected fields (custom_content.authStatus and activity_history) require service_role
+    // after verifying client role and customer ownership via callerClient above.
+    const { error: custUpdateErr } = await supabaseAdmin
+      .from('customers')
+      .update({
         custom_content: updatedCustomContent,
         activity_history: updatedHistory,
-      }).eq('id', cust.id);
+        updated_at: nowIso,
+      })
+      .eq('id', cust.id);
+
+    if (custUpdateErr) {
+      console.error('Database error updating customer authStatus in confirm-password-setup:', custUpdateErr);
+      return res.status(500).json({
+        success: false,
+        code: 'CUSTOMER_UPDATE_FAILED',
+        error: 'Failed to record password setup confirmation.',
+      });
     }
 
     return res.json({ success: true, message: 'Password setup marked as completed.' });
@@ -1928,7 +2102,16 @@ app.post('/api/payments/verify-payment', paymentVerifyLimiter, async (req, res) 
     }
 
     const adminCheck = getAdminClient();
-    const db = adminCheck.client || callerClient;
+    const db = adminCheck.client;
+    if (!db) {
+      return res.status(503).json({
+        success: false,
+        code: adminCheck.code || 'CONFIG_BLOCKER',
+        error:
+          adminCheck.error ||
+          'Server configuration error: admin client is required to verify and record payments.',
+      });
+    }
 
     // 2. Cross-verify with public.orders database record
     const { data: dbOrder, error: dbOrderErr } = await db
@@ -2403,14 +2586,36 @@ app.post('/api/client/redeploy', clientRedeployLimiter, async (req, res) => {
     }
 
     const callerClient = getCallerClient(token);
-    const { data: profile } = await callerClient
+    const { data: profile, error: profileErr } = await callerClient
       .from('profiles')
-      .select('*')
+      .select('id, role, customer_id, full_name')
       .eq('id', authUserData.user.id)
       .maybeSingle();
 
+    if (profileErr) {
+      console.error('Database error verifying caller profile in redeploy:', profileErr);
+      return res.status(500).json({
+        success: false,
+        code: 'PROFILE_LOOKUP_FAILED',
+        error: 'Failed to verify user profile.',
+      });
+    }
+
+    if (!profile || (profile.role !== 'admin' && profile.role !== 'client')) {
+      return res.status(403).json({
+        success: false,
+        code: 'FORBIDDEN',
+        error: 'Access denied: Account is not authorized to trigger website deployments.',
+      });
+    }
+
+    const requestedCustomerId =
+      typeof req.body?.customerId === 'string' && req.body.customerId.trim()
+        ? req.body.customerId.trim()
+        : undefined;
+
     // If client attempts to target a customerId different from their own, explicitly deny with 403 Forbidden
-    if (req.body.customerId && profile?.role !== 'admin' && req.body.customerId !== profile?.customer_id) {
+    if (requestedCustomerId && profile.role !== 'admin' && requestedCustomerId !== profile.customer_id) {
       return res.status(403).json({
         success: false,
         code: 'FORBIDDEN',
@@ -2419,9 +2624,9 @@ app.post('/api/client/redeploy', clientRedeployLimiter, async (req, res) => {
     }
 
     const targetCustomerId =
-      profile?.role === 'admin' && req.body.customerId
-        ? req.body.customerId
-        : profile?.customer_id;
+      profile.role === 'admin' && requestedCustomerId
+        ? requestedCustomerId
+        : profile.customer_id;
 
     if (!targetCustomerId) {
       return res.status(400).json({
@@ -2431,12 +2636,35 @@ app.post('/api/client/redeploy', clientRedeployLimiter, async (req, res) => {
       });
     }
 
-    // Verify caller owns this customer or is admin
-    if (profile?.role !== 'admin' && profile?.customer_id !== targetCustomerId) {
+    // Verify caller owns this customer (via RLS) and account is not suspended before triggering deploy
+    const { data: currentCust, error: custFetchErr } = await callerClient
+      .from('customers')
+      .select('id, account_status, deployment, activity_history')
+      .eq('id', targetCustomerId)
+      .maybeSingle();
+
+    if (custFetchErr) {
+      console.error('Database error fetching customer in redeploy:', custFetchErr);
+      return res.status(500).json({
+        success: false,
+        code: 'CUSTOMER_LOOKUP_FAILED',
+        error: 'Failed to verify customer account.',
+      });
+    }
+
+    if (!currentCust) {
+      return res.status(404).json({
+        success: false,
+        code: 'CUSTOMER_NOT_FOUND',
+        error: 'Customer account not found.',
+      });
+    }
+
+    if (profile.role !== 'admin' && currentCust.account_status === 'Suspended') {
       return res.status(403).json({
         success: false,
-        code: 'FORBIDDEN',
-        error: 'Access denied: You cannot trigger deployments for another client account.',
+        code: 'ACCOUNT_SUSPENDED',
+        error: 'This account has been suspended. Please contact support.',
       });
     }
 
@@ -2451,14 +2679,24 @@ app.post('/api/client/redeploy', clientRedeployLimiter, async (req, res) => {
       });
     }
 
+    const adminCheck = getAdminClient();
+    const supabaseAdmin = adminCheck.client;
+    if (!supabaseAdmin) {
+      return res.status(503).json({
+        success: false,
+        code: adminCheck.code || 'CONFIG_BLOCKER',
+        error: adminCheck.error || 'Server configuration error: admin client is required to record deployments.',
+      });
+    }
+
     // Trigger real upstream deployment hook
     try {
       const hookRes = await fetch(deployWebhook, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          customerId: targetCustomerId,
-          triggeredBy: profile?.full_name || authUserData.user.email,
+          customerId: currentCust.id,
+          triggeredBy: profile.full_name || authUserData.user.email,
           timestamp: new Date().toISOString(),
         }),
       });
@@ -2477,14 +2715,7 @@ app.post('/api/client/redeploy', clientRedeployLimiter, async (req, res) => {
     const nowIso = new Date().toISOString();
     const formattedDate = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
-    // Fetch existing deployment record to preserve targets
-    const { data: currentCust } = await callerClient
-      .from('customers')
-      .select('deployment, activity_history')
-      .eq('id', targetCustomerId)
-      .maybeSingle();
-
-    const existingDeployment = currentCust?.deployment || {};
+    const existingDeployment = currentCust.deployment || {};
     const updatedDeployment = {
       ...existingDeployment,
       deploymentStatus: 'Ready',
@@ -2494,21 +2725,24 @@ app.post('/api/client/redeploy', clientRedeployLimiter, async (req, res) => {
       buildDurationSeconds: Math.floor(12 + Math.random() * 8),
     };
 
-    const existingHistory = currentCust?.activity_history || [];
+    const existingHistory = Array.isArray(currentCust.activity_history) ? currentCust.activity_history : [];
     const newHistoryEntry = {
       id: `act-${Date.now()}`,
       date: nowIso.split('T')[0],
       action: `Website and Edge CDN cache redeployed (${updatedDeployment.buildDurationSeconds}s).`,
-      user: profile?.full_name || 'Client',
+      user: profile.full_name || 'Client',
     };
 
-    const { error: updateErr } = await callerClient
+    // Protected fields (deployment and activity_history) require service_role
+    // after verifying role, ownership, and webhook execution server-side above.
+    const { error: updateErr } = await supabaseAdmin
       .from('customers')
       .update({
         deployment: updatedDeployment,
         activity_history: [newHistoryEntry, ...existingHistory].slice(0, 30),
+        updated_at: nowIso,
       })
-      .eq('id', targetCustomerId);
+      .eq('id', currentCust.id);
 
     if (updateErr) {
       console.error('Failed to record deployment in DB:', updateErr);
@@ -2660,11 +2894,20 @@ app.post('/api/client/onboarding', async (req, res) => {
     }
 
     const callerClient = getCallerClient(token);
-    const { data: profile } = await callerClient
+    const { data: profile, error: profileErr } = await callerClient
       .from('profiles')
-      .select('*')
+      .select('id, role, customer_id, full_name')
       .eq('id', authUserData.user.id)
       .maybeSingle();
+
+    if (profileErr) {
+      console.error('Database error fetching caller profile in onboarding:', profileErr);
+      return res.status(500).json({
+        success: false,
+        code: 'PROFILE_LOOKUP_FAILED',
+        error: 'Failed to verify user profile.',
+      });
+    }
 
     if (!profile) {
       return res.status(404).json({
@@ -2674,12 +2917,20 @@ app.post('/api/client/onboarding', async (req, res) => {
       });
     }
 
-    const isAdmin = profile.role === 'admin' || profile.role === 'superadmin';
+    if (profile.role !== 'admin' && profile.role !== 'client') {
+      return res.status(403).json({
+        success: false,
+        code: 'FORBIDDEN',
+        error: 'Forbidden: Account role is not authorized to submit onboarding.',
+      });
+    }
+
+    const isAdmin = profile.role === 'admin';
 
     // SECURITY: Strictly derive customerId from profile for non-admins
     // Browser-supplied customer_id is strictly ignored for client roles to prevent cross-client tampering
     let customerId = profile.customer_id;
-    if (isAdmin && typeof req.body.customerId === 'string' && req.body.customerId.trim()) {
+    if (isAdmin && typeof req.body?.customerId === 'string' && req.body.customerId.trim()) {
       customerId = req.body.customerId.trim();
     }
 
@@ -2844,6 +3095,17 @@ app.post('/api/client/onboarding', async (req, res) => {
       onboarding: structuredOnboarding,
     };
 
+    const adminCheck = getAdminClient();
+    const supabaseAdmin = adminCheck.client;
+    if (!supabaseAdmin) {
+      return res.status(503).json({
+        success: false,
+        code: adminCheck.code || 'CONFIG_BLOCKER',
+        error: adminCheck.error || 'Server configuration error: admin client is required to record onboarding updates.',
+      });
+    }
+
+    // 1. Update client-editable columns through callerClient so RLS enforces ownership and field rules
     const customerUpdatePayload: Record<string, any> = {
       custom_content: updatedCustomContent,
     };
@@ -2856,32 +3118,15 @@ app.post('/api/client/onboarding', async (req, res) => {
       customerUpdatePayload.template_id = effectiveTemplateId;
     }
 
+    const shouldSetPendingDns = Boolean(structuredOnboarding.customDomain && !existingCust.custom_domain);
     if (structuredOnboarding.customDomain) {
       customerUpdatePayload.custom_domain = structuredOnboarding.customDomain;
-      if (!existingCust.custom_domain) {
-        customerUpdatePayload.dns_status = 'Pending DNS Setup';
-      }
     }
-
-    const actionText = isDraftSave
-      ? 'Client saved onboarding specifications as draft.'
-      : 'Client submitted complete website onboarding requirements.';
-
-    const existingHistory = existingCust.activity_history || [];
-    customerUpdatePayload.activity_history = [
-      {
-        id: `act-${Date.now()}`,
-        date: nowIso.split('T')[0],
-        action: actionText,
-        user: profile.full_name || 'Client',
-      },
-      ...existingHistory,
-    ].slice(0, 30);
 
     const { error: custErr } = await callerClient
       .from('customers')
       .update(customerUpdatePayload)
-      .eq('id', customerId);
+      .eq('id', existingCust.id);
 
     if (custErr) {
       console.error('Database update error in onboarding endpoint:', custErr);
@@ -2892,37 +3137,102 @@ app.post('/api/client/onboarding', async (req, res) => {
       });
     }
 
+    // 2. Update ONLY server-controlled protected fields (activity_history and initial dns_status) via service_role
+    const actionText = isDraftSave
+      ? 'Client saved onboarding specifications as draft.'
+      : 'Client submitted complete website onboarding requirements.';
+
+    const existingHistory = Array.isArray(existingCust.activity_history) ? existingCust.activity_history : [];
+    const protectedUpdatePayload: Record<string, any> = {
+      activity_history: [
+        {
+          id: `act-${Date.now()}`,
+          date: nowIso.split('T')[0],
+          action: actionText,
+          user: profile.full_name || 'Client',
+        },
+        ...existingHistory,
+      ].slice(0, 30),
+      updated_at: nowIso,
+    };
+
+    if (shouldSetPendingDns) {
+      protectedUpdatePayload.dns_status = 'Pending DNS Setup';
+    }
+
+    const { error: protectedErr } = await supabaseAdmin
+      .from('customers')
+      .update(protectedUpdatePayload)
+      .eq('id', existingCust.id);
+
+    if (protectedErr) {
+      console.error('Database update error saving protected onboarding metadata:', protectedErr);
+      return res.status(500).json({
+        success: false,
+        code: 'DATABASE_ERROR',
+        error: 'Onboarding content was saved, but server metadata update failed. Please try again.',
+      });
+    }
+
     // Update active order requirements & milestone if final submission
     if (!isDraftSave) {
-      const { data: activeOrder } = await callerClient
+      const { data: activeOrder, error: orderFetchErr } = await callerClient
         .from('orders')
-        .select('*')
-        .eq('customer_id', customerId)
+        .select('id, customer_id, milestones, requirements')
+        .eq('customer_id', existingCust.id)
         .order('date', { ascending: false })
         .limit(1)
         .maybeSingle();
 
-      if (activeOrder) {
+      if (orderFetchErr) {
+        console.error('Database error fetching active order during onboarding:', orderFetchErr);
+        return res.status(500).json({
+          success: false,
+          code: 'DATABASE_ERROR',
+          error: 'Onboarding details were saved, but the linked order could not be verified. Please try again.',
+        });
+      }
+
+      if (activeOrder && activeOrder.customer_id === existingCust.id) {
         const dateOnly = nowIso.split('T')[0];
-        const updatedMilestones = (activeOrder.milestones || []).map((m: any, idx: number) => {
-          if (idx === 0 || m.title.toLowerCase().includes('onboarding') || m.title.toLowerCase().includes('enrolled')) {
+        const existingMilestones = Array.isArray(activeOrder.milestones) ? activeOrder.milestones : [];
+        const updatedMilestones = existingMilestones.map((m: any, idx: number) => {
+          const title = typeof m?.title === 'string' ? m.title.toLowerCase() : '';
+          if (idx === 0 || title.includes('onboarding') || title.includes('enrolled')) {
             return { ...m, completed: true, date: dateOnly };
           }
           return m;
         });
 
-        const notesToAppend = structuredOnboarding.additionalNotes
-          ? `\n\nClient Intake Notes (${dateOnly}): ${structuredOnboarding.additionalNotes}`
+        const cleanNotes =
+          typeof structuredOnboarding.additionalNotes === 'string'
+            ? structuredOnboarding.additionalNotes.trim()
+            : '';
+        const notesToAppend = cleanNotes
+          ? `\n\nClient Intake Notes (${dateOnly}): ${cleanNotes}`
           : '';
         const updatedRequirements = `${activeOrder.requirements || ''}${notesToAppend}`;
 
-        await callerClient
+        // Clients have no UPDATE RLS policy on public.orders; use service_role strictly for
+        // non-billing onboarding metadata after verifying role, customer ownership, and order link.
+        const { error: orderUpdateErr } = await supabaseAdmin
           .from('orders')
           .update({
             milestones: updatedMilestones,
             requirements: updatedRequirements,
+            updated_at: nowIso,
           })
-          .eq('id', activeOrder.id);
+          .eq('id', activeOrder.id)
+          .eq('customer_id', existingCust.id);
+
+        if (orderUpdateErr) {
+          console.error('Database update error updating onboarding order metadata:', orderUpdateErr);
+          return res.status(500).json({
+            success: false,
+            code: 'DATABASE_ERROR',
+            error: 'Onboarding details were saved, but the linked order could not be updated. Please try again.',
+          });
+        }
       }
     }
 

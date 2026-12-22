@@ -41,7 +41,8 @@ export const ClientWebsite: React.FC = () => {
     setClientTab,
     openConciergeModal,
     showToast,
-    backups
+    backups,
+    refreshData
   } = useApp();
 
   const customer = currentClientCustomer || activeCustomer;
@@ -84,26 +85,48 @@ export const ClientWebsite: React.FC = () => {
     cdnStatus: 'active',
   };
 
-  const handleSaveContent = (e: React.FormEvent) => {
+  // Saving states
+  const [isSavingContent, setIsSavingContent] = useState(false);
+  const [isSwitchingTemplate, setIsSwitchingTemplate] = useState(false);
+
+  const handleSaveContent = async (e: React.FormEvent) => {
     e.preventDefault();
-    updateCustomer(customer.id, {
-      customContent: {
-        headline,
-        tagline,
-        contactEmail,
-        contactPhone,
-        address,
-      },
-    });
-    showToast('Your website content updates have been saved and applied to your live preview!', 'success');
+    setIsSavingContent(true);
+    try {
+      const { authStatus: _protectedAuthStatus, ...existingContent } = (customer.customContent || {}) as Record<string, any>;
+      const result = await updateCustomer(customer.id, {
+        customContent: {
+          ...existingContent,
+          headline,
+          tagline,
+          contactEmail,
+          contactPhone,
+          address,
+        } as typeof customer.customContent,
+      });
+      if (!result.success) {
+        return;
+      }
+      showToast('Your website content updates have been saved and applied to your live preview!', 'success');
+    } finally {
+      setIsSavingContent(false);
+    }
   };
 
-  const handleSwitchTemplate = (newTemplateId: string) => {
-    updateCustomer(customer.id, {
-      templateId: newTemplateId,
-    });
-    setShowTemplateModal(false);
-    showToast('Template switched! Your preview is now rendering the new design layout.', 'success');
+  const handleSwitchTemplate = async (newTemplateId: string) => {
+    setIsSwitchingTemplate(true);
+    try {
+      const result = await updateCustomer(customer.id, {
+        templateId: newTemplateId,
+      });
+      if (!result.success) {
+        return;
+      }
+      setShowTemplateModal(false);
+      showToast('Template switched! Your preview is now rendering the new design layout.', 'success');
+    } finally {
+      setIsSwitchingTemplate(false);
+    }
   };
 
   const handleTriggerRedeploy = async () => {
@@ -134,15 +157,11 @@ export const ClientWebsite: React.FC = () => {
       }
 
       setDeployStep('Validating DNS propagation and TLS certificates...');
+      await refreshData();
 
       setTimeout(() => {
         setIsRedeploying(false);
         setDeployStep('');
-        if (result.deployment) {
-          updateCustomer(customer.id, {
-            deployment: result.deployment,
-          });
-        }
         showToast(result.message || 'Live Edge CDN cache purged and website redeployed successfully!', 'success');
       }, 1000);
     } catch (err: any) {
@@ -482,10 +501,11 @@ export const ClientWebsite: React.FC = () => {
               <div className="pt-3 border-t border-slate-800">
                 <button
                   type="submit"
-                  className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow-lg shadow-indigo-600/25 flex items-center justify-center gap-2 cursor-pointer transition"
+                  disabled={isSavingContent}
+                  className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold shadow-lg shadow-indigo-600/25 flex items-center justify-center gap-2 cursor-pointer transition"
                 >
                   <Save className="w-4 h-4" />
-                  <span>Save & Update My Website</span>
+                  <span>{isSavingContent ? 'Saving...' : 'Save & Update My Website'}</span>
                 </button>
               </div>
             </form>
@@ -524,14 +544,14 @@ export const ClientWebsite: React.FC = () => {
 
                     <button
                       onClick={() => handleSwitchTemplate(tpl.id)}
-                      disabled={isCurrent}
+                      disabled={isCurrent || isSwitchingTemplate}
                       className={`w-full py-2 rounded-xl text-xs font-bold transition ${
                         isCurrent
                           ? 'bg-emerald-600/30 text-emerald-400 cursor-default'
-                          : 'bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer'
+                          : 'bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 disabled:cursor-not-allowed text-white cursor-pointer'
                       }`}
                     >
-                      {isCurrent ? 'Currently Applied' : 'Apply This Template'}
+                      {isCurrent ? 'Currently Applied' : isSwitchingTemplate ? 'Applying...' : 'Apply This Template'}
                     </button>
                   </div>
                 );

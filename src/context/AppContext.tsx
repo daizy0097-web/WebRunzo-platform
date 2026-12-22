@@ -238,7 +238,7 @@ interface AppContextType {
   updatePlan: (id: string, updates: Partial<Plan>) => void;
 
   addCustomer: (customerData: Partial<Customer>) => Customer;
-  updateCustomer: (id: string, updates: Partial<Customer>) => void;
+  updateCustomer: (id: string, updates: Partial<Customer>) => Promise<{ success: boolean; error?: string }>;
   deleteCustomer: (id: string) => void;
   updateCustomerStatus: (id: string, status: CustomerStatus) => void;
   updateWebsiteStatus: (id: string, status: WebsiteStatus) => void;
@@ -275,13 +275,13 @@ interface AppContextType {
   deleteOrder: (id: string) => void;
 
   // Support Tickets
-  addTicket: (ticketData: Omit<SupportTicket, 'id' | 'createdAt'>) => SupportTicket;
+  addTicket: (ticketData: Omit<SupportTicket, 'id' | 'createdAt'>) => Promise<{ success: boolean; ticket?: SupportTicket; error?: string }>;
   updateTicketStatus: (id: string, status: SupportTicket['status']) => void;
   updateTicketPriority: (id: string, priority: string) => void;
   updateTicketLeadTracking: (id: string, leadTrackingStatus: LeadTrackingStatus, adminNotes?: string) => void;
   updateTicketAdminNotes: (id: string, adminNotes: string) => void;
   linkTicketCustomer: (id: string, customerId: string) => void;
-  replyToTicket: (ticketId: string, message: string, sender: 'Client' | 'Admin', senderName: string, attachmentName?: string) => void;
+  replyToTicket: (ticketId: string, message: string, sender: 'Client' | 'Admin', senderName: string, attachmentName?: string) => Promise<{ success: boolean; error?: string }>;
 
   // Notifications
   markNotificationRead: (id: string) => void;
@@ -773,49 +773,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           let profile = await getProfile(sbSession.user.id);
           if (!isMounted) return;
 
-          // Strictly verify role from database profile (never rely on email checks)
-          const isAdmin = profile?.role === 'admin';
-
+          // Strictly verify role from database profile (never rely on email checks or client-side upserts)
           if (!profile) {
-            // Only auto-heal client profiles for non-admin accounts
-            if (!isAdmin) {
-              try {
-                const fullName = sbSession.user.user_metadata?.full_name || sbSession.user.email?.split('@')[0] || 'Client';
-                const { data: newProfile } = await supabase
-                  .from('profiles')
-                  .upsert({
-                    id: sbSession.user.id,
-                    email: sbSession.user.email || '',
-                    full_name: fullName,
-                    role: 'client',
-                    client_tier: 'normal',
-                  })
-                  .select('*')
-                  .maybeSingle();
-                if (newProfile) {
-                  profile = newProfile as any;
-                }
-              } catch (restoreHealErr) {
-                console.warn('Restore profile self-healing notice:', restoreHealErr);
-              }
-            }
+            console.warn('[AUTH_SECURITY] No profile found for authenticated session; denying access without bypassing RLS.');
+            setSession({ role: 'guest', email: '', name: 'Visitor' });
+            await refreshData('guest');
+            return;
           }
 
-          if (profile?.role === 'admin') {
+          if (profile.role === 'admin') {
             const nextSession: UserSession = {
               role: 'admin',
-              email: sbSession.user.email || profile?.email || '',
-              name: profile?.full_name || 'WebRunzo Owner',
+              email: sbSession.user.email || profile.email || '',
+              name: profile.full_name || 'WebRunzo Owner',
             };
             setSession(nextSession);
             await refreshData('admin');
-          } else if (profile?.role === 'client') {
+          } else if (profile.role === 'client') {
             if (!profile.customer_id) {
               try {
-                await supabase.rpc('link_authenticated_client_customer');
-                const refreshedProfile = await getProfile(sbSession.user.id);
-                if (refreshedProfile) {
-                  profile = refreshedProfile;
+                const { data: linkResult, error: linkRpcError } = await supabase.rpc('link_authenticated_client_customer');
+                if (!isMounted) return;
+                if (!linkRpcError && linkResult?.success && linkResult?.customer_id) {
+                  profile.customer_id = linkResult.customer_id;
+                  if (linkResult.client_tier) {
+                    profile.client_tier = linkResult.client_tier;
+                  }
+                } else {
+                  const refreshedProfile = await getProfile(sbSession.user.id);
+                  if (!isMounted) return;
+                  if (refreshedProfile) {
+                    profile = refreshedProfile;
+                  }
                 }
               } catch (linkErr) {
                 console.warn('Session restore customer linking notice:', linkErr);
@@ -823,13 +812,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }
             // Strict check: Only establish client session if verified customer_id exists (NEVER use user.id)
             if (profile.customer_id) {
-              const tier = profile.client_tier || 'normal';
+              const { data: customerRecord, error: custFetchErr } = await supabase
+                .from('customers')
+                .select('id, name, business_name, email, client_tier, account_status')
+                .eq('id', profile.customer_id)
+                .maybeSingle();
+
+              if (!isMounted) return;
+
+              if (custFetchErr || !customerRecord) {
+                console.warn('[AUTH_SECURITY] Linked customer record not found during session restore:', {
+                  customerId: profile.customer_id,
+                  custFetchErr,
+                });
+                if (!custFetchErr) {
+                  await supabase.auth.signOut();
+                }
+                setSession({ role: 'guest', email: '', name: 'Visitor' });
+                await refreshData('guest');
+                return;
+              }
+
+              if (customerRecord.account_status === 'Suspended') {
+                console.warn('[AUTH_SECURITY] Suspended customer blocked during session restore:', customerRecord.id);
+                await supabase.auth.signOut();
+                setSession({ role: 'guest', email: '', name: 'Visitor' });
+                await refreshData('guest');
+                addToast('error', 'Account Suspended', 'Access Denied: Your client account has been suspended. Please contact customer support.');
+                return;
+              }
+
+              const verifiedCustomerId = customerRecord.id;
+              const tier: 'normal' | 'premium' =
+                customerRecord.client_tier === 'premium' || profile.client_tier === 'premium'
+                  ? 'premium'
+                  : 'normal';
               const nextSession: UserSession = {
                 role: tier === 'premium' ? 'premium_client' : 'normal_client',
-                customerId: profile.customer_id,
+                customerId: verifiedCustomerId,
                 clientTier: tier,
                 email: sbSession.user.email || profile.email || '',
-                name: profile.business_name || profile.full_name || 'Client',
+                name: customerRecord.business_name || profile.business_name || profile.full_name || 'Client',
               };
               setSession(nextSession);
 
@@ -848,11 +871,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 addToast('error', 'Access Denied', 'Administrator privileges required. Client accounts cannot access Admin portals.');
               }
 
-              await refreshData(nextSession.role, profile.customer_id);
+              await refreshData(nextSession.role, verifiedCustomerId);
             } else {
               setSession({ role: 'guest', email: '', name: 'Visitor' });
               await refreshData('guest');
             }
+          } else {
+            setSession({ role: 'guest', email: '', name: 'Visitor' });
+            await refreshData('guest');
           }
         } else {
           // Public visitor - fetch marketplace templates, plans, and public settings
@@ -1077,10 +1103,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             linkResult,
             error: linkRpcError ? { code: linkRpcError.code, message: linkRpcError.message } : null,
           });
-          if (!linkRpcError && linkResult?.success && linkResult?.customerId) {
-            profile.customer_id = linkResult.customerId;
-            if (linkResult.clientTier) {
-              profile.client_tier = linkResult.clientTier;
+          if (!linkRpcError && linkResult?.success && linkResult?.customer_id) {
+            profile.customer_id = linkResult.customer_id;
+            if (linkResult.client_tier) {
+              profile.client_tier = linkResult.client_tier;
             }
           } else {
             // Re-fetch profile to check if database trigger or concurrent operation linked the customer
@@ -1789,20 +1815,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return newCust;
   };
 
-  const updateCustomer = (id: string, updates: Partial<Customer>) => {
+  const updateCustomer = async (
+    id: string,
+    updates: Partial<Customer>
+  ): Promise<{ success: boolean; error?: string }> => {
+    const result = await dbUpdateCustomer(id, updates);
+    if (result?.error) {
+      console.warn('Error updating customer in Supabase:', result.error);
+      addToast('error', 'Update Failed', result.error || 'Changes could not be saved.');
+      return { success: false, error: result.error };
+    }
+
     setCustomers((prev) =>
-      prev.map((c) => {
-        if (c.id === id) {
-          const updated = { ...c, ...updates };
-          return updated;
-        }
-        return c;
-      })
+      prev.map((c) => (c.id === id ? { ...c, ...updates } : c))
     );
-    dbUpdateCustomer(id, updates).catch((err) => {
-      console.warn('Error updating customer in Supabase:', err);
-    });
+    await refreshData();
     addToast('success', 'Customer Updated', 'Changes have been saved successfully.');
+    return { success: true };
   };
 
   const toggleCustomerTier = (customerId: string) => {
@@ -2327,7 +2356,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // Support Ticket Actions
-  const addTicket = (ticketData: Omit<SupportTicket, 'id' | 'createdAt'>): SupportTicket => {
+  const addTicket = async (
+    ticketData: Omit<SupportTicket, 'id' | 'createdAt'>
+  ): Promise<{ success: boolean; ticket?: SupportTicket; error?: string }> => {
     const now = new Date();
     const formatted = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
     const newTkt: SupportTicket = {
@@ -2338,13 +2369,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       leadTrackingStatus: ticketData.leadTrackingStatus || 'Assistance Request',
       replies: ticketData.replies || [],
     };
-    setTickets((prev) => [newTkt, ...prev]);
-    dbAddTicket(newTkt).catch((err) => {
-      console.warn('Error adding ticket to Supabase:', err);
-    });
-    logActivity('customer', `${newTkt.queryType || 'Support'} Submitted`, `${newTkt.clientName} (${newTkt.businessName}) submitted: "${newTkt.subject}".`, session.name, newTkt.customerId);
 
-    // Create client notification
+    const result = await dbAddTicket(newTkt);
+    if (result?.error) {
+      console.warn('Error adding ticket to Supabase:', result.error);
+      addToast('error', 'Submission Failed', result.error || 'Could not submit your support request.');
+      return { success: false, error: result.error };
+    }
+
+    setTickets((prev) => [newTkt, ...prev]);
+
+    // Create client notification locally for immediate feedback before refresh
     if (newTkt.customerId) {
       setNotifications((prev) => [
         {
@@ -2362,6 +2397,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ]);
     }
 
+    await refreshData();
+    logActivity('customer', `${newTkt.queryType || 'Support'} Submitted`, `${newTkt.clientName} (${newTkt.businessName}) submitted: "${newTkt.subject}".`, session.name, newTkt.customerId);
     addToast(
       'success',
       newTkt.queryType === 'Premium Assistance' ? 'Assistance Request Received' : 'Query Received',
@@ -2369,7 +2406,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ? 'Your assistance request has been received. Our team will review it and get back to you.'
         : 'Your query has been received. Our team will review it and get back to you.'
     );
-    return newTkt;
+    return { success: true, ticket: newTkt };
   };
 
   const updateTicketStatus = (id: string, status: SupportTicket['status']) => {
@@ -2489,13 +2526,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     addToast('success', 'Internal Notes Saved', 'Scope notes stored securely.');
   };
 
-  const replyToTicket = (
+  const replyToTicket = async (
     ticketId: string,
     message: string,
     sender: 'Client' | 'Admin',
     senderName: string,
     attachmentName?: string
-  ) => {
+  ): Promise<{ success: boolean; error?: string }> => {
     const now = new Date();
     const formatted = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
     const newReply = {
@@ -2508,19 +2545,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     const targetTicket = tickets.find((t) => t.id === ticketId);
-    const nextStatus: QueryStatus =
-      sender === 'Admin' && (targetTicket?.status === 'New' || targetTicket?.status === 'In Review')
-        ? 'In Progress'
-        : sender === 'Client' && targetTicket?.status === 'Waiting for Customer'
-        ? 'In Review'
-        : targetTicket?.status || 'In Progress';
+    // Only Admins compute/update status directly; client reply transitions come from DB trigger + refreshData()
+    const nextStatus: QueryStatus | undefined =
+      sender === 'Admin'
+        ? targetTicket?.status === 'New' || targetTicket?.status === 'In Review'
+          ? 'In Progress'
+          : targetTicket?.status || 'In Progress'
+        : undefined;
+
+    const effectiveCustomerId =
+      targetTicket?.customerId ||
+      customers.find((c) => targetTicket?.email && c.email?.toLowerCase() === targetTicket.email.toLowerCase())?.id;
+
+    const result = await dbAddTicketReply(ticketId, newReply, effectiveCustomerId, targetTicket?.subject, nextStatus);
+    if (result?.error) {
+      console.warn('Error adding ticket reply in Supabase:', result.error);
+      addToast('error', 'Reply Failed', result.error || 'Could not post your reply.');
+      return { success: false, error: result.error };
+    }
 
     setTickets((prev) =>
       prev.map((t) => {
         if (t.id === ticketId) {
           return {
             ...t,
-            status: nextStatus,
+            ...(nextStatus ? { status: nextStatus } : {}),
             replies: [...(t.replies || []), newReply],
             updatedAt: formatted,
           };
@@ -2528,12 +2577,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return t;
       })
     );
-
-    const effectiveCustomerId = targetTicket?.customerId || customers.find((c) => targetTicket?.email && c.email?.toLowerCase() === targetTicket.email.toLowerCase())?.id;
-
-    dbAddTicketReply(ticketId, newReply, effectiveCustomerId, targetTicket?.subject, nextStatus).catch((err) => {
-      console.warn('Error adding ticket reply in Supabase:', err);
-    });
 
     if (effectiveCustomerId && sender === 'Admin') {
       setNotifications((prev) => [
@@ -2550,7 +2593,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ]);
     }
 
+    await refreshData();
     addToast('success', 'Message Sent', 'Your reply has been posted.');
+    return { success: true };
   };
 
   const markNotificationRead = (id: string) => {
@@ -2848,7 +2893,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const currentClientCustomer =
     (session.role === 'normal_client' || session.role === 'premium_client') && session.customerId
-      ? customers.find((c) => c.id === session.customerId || (session.email && c.email.toLowerCase() === session.email.toLowerCase()))
+      ? customers.find((c) => c.id === session.customerId)
       : undefined;
 
   const isPremiumClient =

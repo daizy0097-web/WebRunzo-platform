@@ -545,7 +545,23 @@ export async function fetchApplicationData(
     };
   }
 
-  // If Client (normal_client or premium_client): RLS ensures only client's records are returned!
+  // If Client (normal_client or premium_client): require customerId and apply explicit filters alongside RLS
+  if (!customerId) {
+    return {
+      plans,
+      templates,
+      customers: [],
+      orders: [],
+      payments: [],
+      tickets: [],
+      notifications: [],
+      enquiries: [],
+      backups: [],
+      activityLogs: [],
+      settings,
+    };
+  }
+
   const [
     custRes,
     storageRes,
@@ -554,23 +570,31 @@ export async function fetchApplicationData(
     ordersRes,
     paymentsRes,
     ticketsRes,
-    repliesRes,
     notifRes,
     backupsRes,
     logsRes,
   ] = await Promise.all([
-    supabase.from('customers').select('*'),
-    supabase.from('customer_storage').select('*'),
-    supabase.from('customer_files').select('*').order('uploaded_at', { ascending: false }),
-    supabase.from('storage_history').select('*').order('created_at', { ascending: false }),
-    supabase.from('orders').select('*').order('date', { ascending: false }),
-    supabase.from('payments').select('*').order('date', { ascending: false }),
-    supabase.from('support_tickets').select('*').order('created_at', { ascending: false }),
-    supabase.from('ticket_replies').select('*').order('created_at', { ascending: true }),
-    supabase.from('client_notifications').select('*').order('date', { ascending: false }),
-    supabase.from('website_backups').select('*').order('timestamp', { ascending: false }),
-    supabase.from('activity_logs').select('*').order('timestamp', { ascending: false }).limit(50),
+    supabase.from('customers').select('*').eq('id', customerId),
+    supabase.from('customer_storage').select('*').eq('customer_id', customerId),
+    supabase.from('customer_files').select('*').eq('customer_id', customerId).order('uploaded_at', { ascending: false }),
+    supabase.from('storage_history').select('*').eq('customer_id', customerId).order('created_at', { ascending: false }),
+    supabase.from('orders').select('*').eq('customer_id', customerId).order('date', { ascending: false }),
+    supabase.from('payments').select('*').eq('customer_id', customerId).order('date', { ascending: false }),
+    supabase.from('support_tickets').select('*').eq('customer_id', customerId).order('created_at', { ascending: false }),
+    supabase.from('client_notifications').select('*').eq('customer_id', customerId).order('date', { ascending: false }),
+    supabase.from('website_backups').select('*').eq('customer_id', customerId).order('timestamp', { ascending: false }),
+    supabase.from('activity_logs').select('*').eq('customer_id', customerId).order('timestamp', { ascending: false }).limit(50),
   ]);
+
+  const ticketIds = (ticketsRes.data || []).map((t: any) => t.id).filter(Boolean);
+  const repliesRes =
+    ticketIds.length > 0
+      ? await supabase
+          .from('ticket_replies')
+          .select('*')
+          .in('ticket_id', ticketIds)
+          .order('created_at', { ascending: true })
+      : { data: [], error: null };
 
   console.log('[AUTH_DIAGNOSTIC] fetchApplicationData client queries completed:', {
     role,
@@ -735,14 +759,21 @@ export async function dbUpdateCustomer(
     if (updates.activityHistory !== undefined) payload.activity_history = updates.activityHistory;
     payload.updated_at = new Date().toISOString();
 
-    const { error } = await supabase.from('customers').update(payload).eq('id', customerId);
+    const { data, error } = await supabase
+      .from('customers')
+      .update(payload)
+      .eq('id', customerId)
+      .select('id');
     if (error) {
       console.error('dbUpdateCustomer error:', error);
       return { error: error.message };
     }
+    if (!data || data.length === 0) {
+      return { error: 'Update was not permitted or customer record was not found.' };
+    }
     return {};
   } catch (err: any) {
-    return { error: err.message };
+    return { error: err?.message || 'Failed to update customer.' };
   }
 }
 
@@ -1073,10 +1104,19 @@ export async function dbAddOrder(order: Order): Promise<{ error?: string; order?
       return { error: 'Unauthorized: Anonymous users cannot create orders directly.' };
     }
 
-    // Check if user is admin
-    const isAdminUser =
-      session.user.email?.toLowerCase().trim() === 'hello.webrunzo@gmail.com' ||
-      (await supabase.from('profiles').select('role').eq('id', session.user.id).maybeSingle()).data?.role === 'admin';
+    // Check verified admin role from public.profiles (no hardcoded admin email)
+    const { data: callerProfile, error: profileErr } = await supabase
+      .from('profiles')
+      .select('role')
+      .eq('id', session.user.id)
+      .maybeSingle();
+
+    if (profileErr) {
+      console.error('dbAddOrder profile lookup error:', profileErr);
+      return { error: 'Failed to verify account permissions.' };
+    }
+
+    const isAdminUser = callerProfile?.role === 'admin';
 
     if (isAdminUser) {
       if (order.customerId) {
@@ -1373,9 +1413,9 @@ export async function dbAddTicket(ticket: SupportTicket): Promise<{ error?: stri
       return { error: error.message };
     }
 
-    // Insert automatic notification
+    // Insert automatic notification (non-fatal if receipt insert fails)
     if (ticket.customerId) {
-      await supabase.from('client_notifications').insert({
+      const { error: notifErr } = await supabase.from('client_notifications').insert({
         id: `notif-${Date.now()}`,
         customer_id: ticket.customerId,
         title: ticket.queryType === 'Premium Assistance' ? 'Assistance Request Received' : 'Support Query Received',
@@ -1384,11 +1424,14 @@ export async function dbAddTicket(ticket: SupportTicket): Promise<{ error?: stri
         read: false,
         type: 'info',
       });
+      if (notifErr) {
+        console.warn('dbAddTicket notification warning:', notifErr.message);
+      }
     }
 
     return {};
   } catch (err: any) {
-    return { error: err.message };
+    return { error: err?.message || 'Failed to create support ticket.' };
   }
 }
 
@@ -1459,16 +1502,24 @@ export async function dbAddTicketReply(
       return { error: replyErr.message };
     }
 
-    // Update ticket status and updated_at
-    const statusToSet = nextStatus || (reply.sender === 'Admin' ? 'In Progress' : 'In Review');
-    await supabase
-      .from('support_tickets')
-      .update({ status: statusToSet, updated_at: new Date().toISOString() })
-      .eq('id', ticketId);
+    // Only Admins update ticket status directly; client replies rely on the database trigger
+    // (Waiting for Customer -> In Review) so direct client status updates are never sent.
+    if (reply.sender === 'Admin') {
+      const statusToSet = nextStatus || 'In Progress';
+      const { error: statusErr } = await supabase
+        .from('support_tickets')
+        .update({ status: statusToSet, updated_at: new Date().toISOString() })
+        .eq('id', ticketId);
 
-    // Notify client if Admin replied
+      if (statusErr) {
+        console.error('dbAddTicketReply status update error:', statusErr);
+        return { error: statusErr.message };
+      }
+    }
+
+    // Notify client if Admin replied (non-fatal if notification insert fails)
     if (reply.sender === 'Admin' && customerId) {
-      await supabase.from('client_notifications').insert({
+      const { error: notifErr } = await supabase.from('client_notifications').insert({
         id: `notif-${Date.now()}`,
         customer_id: customerId,
         title: `New Reply on: ${ticketSubject || 'Support Query'}`,
@@ -1477,11 +1528,14 @@ export async function dbAddTicketReply(
         read: false,
         type: 'info',
       });
+      if (notifErr) {
+        console.warn('dbAddTicketReply notification warning:', notifErr.message);
+      }
     }
 
     return {};
   } catch (err: any) {
-    return { error: err.message };
+    return { error: err?.message || 'Failed to send reply.' };
   }
 }
 

@@ -20,7 +20,7 @@ declare global {
 }
 
 export const ClientPlan: React.FC = () => {
-  const { activeCustomer, plans, settings, updateCustomer, showToast } = useApp();
+  const { activeCustomer, plans, settings, refreshData, showToast } = useApp();
 
   if (!activeCustomer) return null;
 
@@ -123,30 +123,13 @@ export const ClientPlan: React.FC = () => {
               throw new Error(verifyData.error || 'Payment signature verification failed.');
             }
 
-            // Update client local state aligned with customers schema
-            const todayDate = new Date().toISOString().split('T')[0];
-            const nextExpiryDate = new Date(Date.now() + 365 * 86400000).toISOString().split('T')[0];
-            const isVipTier = newPlanId === 'plan-business';
-
-            updateCustomer(activeCustomer.id, {
-              planId: newPlanId,
-              paymentStatus: 'Paid',
-              accountStatus: 'Active',
-              subscriptionState: 'ACTIVE',
-              planStartDate: todayDate,
-              planExpiryDate: nextExpiryDate,
-              autoRenew: true,
-              websiteStatus: 'Live',
-              clientTier: isVipTier ? 'premium' : (activeCustomer.clientTier || 'normal'),
-              slaLevel: isVipTier
-                ? '2-Hour VIP Priority SLA'
-                : newPlanId === 'plan-pro'
-                ? 'Priority 12h'
-                : 'Standard 24h',
-            });
+            // Sync authoritative subscription, billing, and tier state persisted by the backend
+            await refreshData();
+            const verifiedPlanName =
+              plans.find((p) => p.id === verifyData.planId)?.name || data.planName;
 
             showToast(
-              `Success! You have been upgraded to the ${data.planName}. Subscription active.`,
+              `Success! You have been upgraded to the ${verifiedPlanName}. Subscription active.`,
               'success'
             );
           } catch (vErr: any) {

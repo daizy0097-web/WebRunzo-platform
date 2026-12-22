@@ -390,33 +390,10 @@ export const ClientLogin: React.FC = () => {
 
       setIsLoading(true);
 
+      const GENERIC_RESET_MESSAGE =
+        'If an account exists for this email, a password reset link has been sent. Please check your inbox and spam folder.';
+
       try {
-        /*
-         * Optional pre-check: verify if the account exists via check_account_exists RPC
-         * or known database tables if available.
-         */
-        let accountCheckResolved = false;
-        let accountFound = false;
-
-        try {
-          const { data: existsResult, error: rpcError } = await supabase.rpc(
-            'check_account_exists',
-            { email_input: normalizedEmail }
-          );
-
-          if (!rpcError && typeof existsResult === 'boolean') {
-            accountCheckResolved = true;
-            accountFound = existsResult;
-          }
-        } catch (rpcErr) {
-          console.debug('RPC check_account_exists check skipped:', rpcErr);
-        }
-
-        // If the database verified that this email does not exist anywhere in auth/profiles/customers:
-        if (accountCheckResolved && !accountFound) {
-          setError('This email is not associated with a WebRunzo account.');
-          return;
-        }
 
         /*
          * Dynamic App Origin Resolution:
@@ -473,18 +450,25 @@ export const ClientLogin: React.FC = () => {
             rawMsg.includes('email not found') ||
             (resetError as any).status === 404
           ) {
-            setError('This email is not associated with a WebRunzo account.');
-          } else {
-            console.warn('Password reset request error:', resetError.message || resetError);
-            setError(
-              resetError.message ||
-                'Unable to send password reset email. Please try again later.'
-            );
+            try {
+              sessionStorage.setItem(storageKey, Date.now().toString());
+            } catch {
+              // Ignore
+            }
+            setResetCooldown(60);
+            setSuccess(GENERIC_RESET_MESSAGE);
+            return;
           }
+
+          console.warn('Password reset request error:', resetError.message || resetError);
+          setError(
+            resetError.message ||
+              'Unable to send password reset email. Please try again later.'
+          );
           return;
         }
 
-        // Successful password reset email dispatched
+        // Generic response avoids disclosing whether the email is registered
         try {
           sessionStorage.setItem(storageKey, Date.now().toString());
         } catch {
@@ -492,9 +476,7 @@ export const ClientLogin: React.FC = () => {
         }
         setResetCooldown(60);
 
-        setSuccess(
-          'Password reset link has been sent to your email. Please check your inbox and spam folder.'
-        );
+        setSuccess(GENERIC_RESET_MESSAGE);
       } catch (err: any) {
         const rawMsg = (err?.message || '').toLowerCase();
         if (
@@ -669,29 +651,28 @@ export const ClientLogin: React.FC = () => {
         setShowConfirmPassword(false);
 
         /*
-         * Clean URL hash so refreshing does not re-trigger recovery mode
+         * End temporary recovery session BEFORE clearing reset flags so the
+         * recovery session cannot transition into the authenticated portal.
          */
+        const { error: signOutError } = await supabase.auth.signOut();
+        if (signOutError) {
+          console.warn('Recovery sign-out notice:', signOutError.message || signOutError);
+          setError(
+            'Password updated, but the recovery session could not be closed. Please sign out or close this tab before logging in.'
+          );
+          return;
+        }
+
         clearRecoveryUrlState();
         setStoredPasswordResetActive(false);
         setIsPasswordResetMode(false);
 
-        /*
-         * End temporary recovery session and transition to login.
-         */
-        setTimeout(
-          async () => {
-            await supabase.auth.signOut();
-            clearRecoveryUrlState();
-            setStoredPasswordResetActive(false);
-            setIsPasswordResetMode(false);
-
-            setView('login');
-            setSuccess(
-              'Password reset successfully. You can now log in with your new password.'
-            );
-          },
-          1800
-        );
+        setTimeout(() => {
+          setView('login');
+          setSuccess(
+            'Password reset successfully. You can now log in with your new password.'
+          );
+        }, 1800);
       } catch (err: any) {
         console.warn(
           'Unexpected password update issue:',
